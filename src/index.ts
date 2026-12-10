@@ -286,6 +286,12 @@ const server = new McpServer({
     title: 'Claude Code Terminal',
     description: 'Start and control Anthropic Claude Code CLI coding sessions.',
     icons: [{ src: `https://unpkg.com/${pkg.name}@${pkg.version}/icon.png`, mimeType: 'image/png' }],
+}, {
+    instructions: `Two ways to run Claude Code:
+- claude_print runs one task with claude -p and blocks until it finishes or timeout_ms passes. It cannot answer permission prompts, so grant what the task needs up front with permission_mode (for example acceptEdits) or allowed_tools; otherwise tool calls are denied and the run may end without doing the work. For a follow-up in the same conversation, use output_format "json", read session_id from the result, and pass it as resume in the next call.
+- start_claude_session opens an interactive session for multi-step work, steering, or answering prompts. Drive it with send_claude_input and read_claude_session, and set until_idle_ms (about 3000) with a generous wait (read_after_ms or wait_ms, up to 600000) so a call returns once Claude Code finishes its turn instead of after a fixed delay. Idle also means it may be waiting on a permission or choice prompt: read the screen and answer with control keys (up, down, enter, escape). If the result has a hint, follow it; in an untrusted folder the first screen is a trust dialog.
+
+The "screen" view shows only the visible terminal; use "scrollback" for history since the last clear. Sessions live only in this MCP process: stop finished sessions with stop_claude_session, and after a restart continue a conversation with resume instead of the old session_id. Check check_claude_cli first if the CLI may be missing or logged out. dangerously_skip_permissions and permission_mode bypassPermissions remove all safety prompts; use them only when the user asked for that in an isolated environment.`,
 });
 
 const permissionModeSchema = z.enum(['default', 'manual', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']);
