@@ -1,50 +1,36 @@
 #!/usr/bin/env node
+import { listSessions, query } from '@anthropic-ai/claude-agent-sdk';
+import type {
+    CanUseTool,
+    Options,
+    PermissionMode,
+    PermissionResult,
+    PermissionUpdate,
+    Query,
+    SDKMessage,
+    SDKResultMessage,
+    SDKUserMessage,
+} from '@anthropic-ai/claude-agent-sdk';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import xtermHeadless from '@xterm/headless';
-import type { IMarker, Terminal as HeadlessTerminal } from '@xterm/headless';
-import { spawn as spawnChild } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { platform } from 'node:os';
 import * as path from 'node:path';
-import * as pty from 'node-pty';
 import { z } from 'zod';
 
-const { Terminal } = xtermHeadless;
 const pkg = createRequire(import.meta.url)('../package.json') as { name: string; version: string };
 
-type PermissionMode = 'default' | 'manual' | 'acceptEdits' | 'plan' | 'auto' | 'dontAsk' | 'bypassPermissions';
-type OutputView = 'screen' | 'scrollback' | 'raw';
-
-interface ClaudeSession {
-    id: string;
-    command: string;
-    args: string[];
-    cwd: string;
-    createdAt: string;
-    cols: number;
-    rows: number;
-    process: pty.IPty;
-    terminal: HeadlessTerminal;
-    // Start of the scrollback view; moved forward by read_claude_session clear=true.
-    scrollbackMark?: IMarker;
-    output: string;
-    lastOutputAt: number;
-    exitCode?: number;
-    exitSignal?: number;
-}
-
-const MAX_BUFFER_CHARS = 250_000;
-const DEFAULT_READ_CHARS = 12_000;
-const MAX_WAIT_MS = 600_000;
-const SCROLLBACK_LINES = 5_000;
-const sessions = new Map<string, ClaudeSession>();
-const isWindows = platform() === 'win32';
+const MAX_WAIT_MS = 3_600_000;
+const DEFAULT_RUN_TIMEOUT_MS = 600_000;
+const DEFAULT_SESSION_WAIT_MS = 300_000;
+const DEFAULT_EVENT_CHARS = 8_000;
+const MAX_EVENTS = 1_000;
+const MAX_EVENT_TEXT = 2_000;
+const STDERR_LINES = 20;
 
 // Variables that tie a process to the Claude Code session hosting this MCP server (for example its
-// messaging socket and token). Spawned sessions are independent, so they must not inherit them.
+// messaging socket and token). Sessions started here are independent, so they must not inherit them.
 const PARENT_SESSION_ENV = [
     'CLAUDECODE',
     'CLAUDE_PID',
@@ -62,8 +48,20 @@ function log(msg: string): void {
     process.stderr.write(`[claude-code-terminal-mcp ${new Date().toISOString()}] ${msg}\n`);
 }
 
-function sleep(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+function errorMessage(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+}
+
+function truncate(text: string, max: number): string {
+    return text.length > max ? `${text.slice(0, max)}… [${text.length - max} more chars]` : text;
+}
+
+function jsonText(value: unknown): string {
+    return JSON.stringify(value, null, 2);
+}
+
+function textResult(value: unknown, isError = false) {
+    return { content: [{ type: 'text' as const, text: typeof value === 'string' ? value : jsonText(value) }], isError };
 }
 
 function childEnv(): Record<string, string> {
@@ -71,639 +69,752 @@ function childEnv(): Record<string, string> {
     for (const [key, value] of Object.entries(process.env)) {
         if (value !== undefined && !PARENT_SESSION_ENV.includes(key)) env[key] = value;
     }
+    env.CLAUDE_AGENT_SDK_CLIENT_APP = `${pkg.name}/${pkg.version}`;
+    // Emits session_state_changed, the authoritative signal that a turn is over.
+    env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS = '1';
     return env;
 }
 
 function resolveCwd(cwd?: string): string {
     const resolved = path.resolve(cwd || process.cwd());
-    if (!existsSync(resolved)) {
-        throw new Error(`Working directory does not exist: ${resolved}`);
-    }
+    if (!existsSync(resolved)) throw new Error(`Working directory does not exist: ${resolved}`);
     return resolved;
 }
 
-function claudeCommand(command?: string): string {
-    const configured = command?.trim() || process.env.CLAUDE_CODE_CLI_PATH?.trim() || 'claude';
-    if (configured.includes('\0')) throw new Error('Invalid Claude command path');
-    return configured;
+function claudeExecutable(configured?: string): string | undefined {
+    const value = configured?.trim() || process.env.CLAUDE_CODE_CLI_PATH?.trim();
+    return value || undefined;
 }
 
-function appendCommonClaudeArgs(args: string[], opts: {
-    model?: string;
-    agent?: string;
-    effort?: string;
-    permissionMode?: PermissionMode;
-    addDirs?: string[];
-    allowedTools?: string[];
-    disallowedTools?: string[];
-    tools?: string;
-    mcpConfig?: string[];
-    settings?: string;
-    systemPrompt?: string;
-    appendSystemPrompt?: string;
-    resume?: string;
-    continueConversation?: boolean;
-    dangerouslySkipPermissions?: boolean;
-    bare?: boolean;
-    safeMode?: boolean;
-    verbose?: boolean;
-}): void {
-    if (opts.model) args.push('--model', opts.model);
-    if (opts.agent) args.push('--agent', opts.agent);
-    if (opts.effort) args.push('--effort', opts.effort);
-    if (opts.permissionMode) args.push('--permission-mode', opts.permissionMode);
-    for (const dir of opts.addDirs || []) args.push('--add-dir', path.resolve(dir));
-    for (const tool of opts.allowedTools || []) args.push('--allowedTools', tool);
-    for (const tool of opts.disallowedTools || []) args.push('--disallowedTools', tool);
-    if (opts.tools !== undefined) args.push('--tools', opts.tools);
-    for (const cfg of opts.mcpConfig || []) args.push('--mcp-config', cfg);
-    if (opts.settings) args.push('--settings', opts.settings);
-    if (opts.systemPrompt) args.push('--system-prompt', opts.systemPrompt);
-    if (opts.appendSystemPrompt) args.push('--append-system-prompt', opts.appendSystemPrompt);
-    if (opts.resume) args.push('--resume', opts.resume);
-    if (opts.continueConversation) args.push('--continue');
-    if (opts.dangerouslySkipPermissions) args.push('--dangerously-skip-permissions');
-    if (opts.bare) args.push('--bare');
-    if (opts.safeMode) args.push('--safe-mode');
-    if (opts.verbose) args.push('--verbose');
-}
+// Prompt input for a live session: user messages are pushed in as the calling agent sends them.
+class MessageQueue implements AsyncIterable<SDKUserMessage> {
+    private items: SDKUserMessage[] = [];
+    private waiting?: (result: IteratorResult<SDKUserMessage, undefined>) => void;
+    private ended = false;
 
-// Variadic options such as --allowedTools and optional-value options such as --remote-control would
-// otherwise consume the prompt as one of their values.
-function appendPrompt(args: string[], prompt?: string): void {
-    if (prompt) args.push('--', prompt);
-}
+    push(message: SDKUserMessage): void {
+        if (this.ended) throw new Error('Session input is closed');
+        if (this.waiting) {
+            const resolve = this.waiting;
+            this.waiting = undefined;
+            resolve({ value: message, done: false });
+        } else {
+            this.items.push(message);
+        }
+    }
 
-function trimSessionBuffer(session: ClaudeSession): void {
-    if (session.output.length > MAX_BUFFER_CHARS) {
-        session.output = session.output.slice(session.output.length - MAX_BUFFER_CHARS);
+    end(): void {
+        this.ended = true;
+        if (this.waiting) {
+            const resolve = this.waiting;
+            this.waiting = undefined;
+            resolve({ value: undefined, done: true });
+        }
+    }
+
+    [Symbol.asyncIterator](): AsyncIterator<SDKUserMessage, undefined> {
+        return {
+            next: () => {
+                if (this.items.length) return Promise.resolve({ value: this.items.shift()!, done: false });
+                if (this.ended) return Promise.resolve({ value: undefined, done: true });
+                return new Promise(resolve => { this.waiting = resolve; });
+            },
+        };
     }
 }
 
-function flushTerminal(session: ClaudeSession): Promise<void> {
-    return new Promise(resolve => session.terminal.write('', resolve));
+type Approvals = 'caller' | 'none';
+type SessionState = 'running' | 'needs_response' | 'idle' | 'closed';
+
+interface PendingRequest {
+    id: string;
+    toolName: string;
+    input: Record<string, unknown>;
+    title?: string;
+    description?: string;
+    reason?: string;
+    blockedPath?: string;
+    suggestions?: PermissionUpdate[];
+    createdAt: string;
+    resolve: (result: PermissionResult) => void;
 }
 
-function renderLines(session: ClaudeSession, start: number): string {
-    const buffer = session.terminal.buffer.active;
-    let text = '';
-    for (let i = Math.max(0, start); i < buffer.length; i++) {
-        const line = buffer.getLine(i);
-        if (!line) continue;
-        if (i > start && !line.isWrapped) text += '\n';
-        text += line.translateToString(!buffer.getLine(i + 1)?.isWrapped);
-    }
-    return text.replace(/\s+$/, '');
+interface EventData {
+    type: string;
+    [key: string]: unknown;
 }
 
-async function sessionOutput(session: ClaudeSession, view: OutputView, maxChars = DEFAULT_READ_CHARS): Promise<string> {
-    const limit = Math.max(1, maxChars);
-    if (view === 'raw') return session.output.slice(-limit);
-    await flushTerminal(session);
-    const buffer = session.terminal.buffer.active;
-    const mark = session.scrollbackMark;
-    const start = view === 'screen' ? buffer.baseY : (mark && !mark.isDisposed ? mark.line : 0);
-    return renderLines(session, start).slice(-limit);
+interface SessionEvent extends EventData {
+    seq: number;
 }
 
-async function clearSessionOutput(session: ClaudeSession): Promise<void> {
-    session.output = '';
-    await flushTerminal(session);
-    // Keep the visible screen readable; only drop the history above it from the scrollback view.
-    session.scrollbackMark?.dispose();
-    session.scrollbackMark = session.terminal.registerMarker(-session.terminal.buffer.active.cursorY);
-}
-
-async function sessionHint(session: ClaudeSession): Promise<string | undefined> {
-    if (session.exitCode !== undefined) return undefined;
-    const screen = await sessionOutput(session, 'screen');
-    if (/trust this folder/i.test(screen)) {
-        return 'Claude Code is asking whether to trust this folder. "No, exit" is selected by default: send control "down" and then control "enter" to trust it, or "escape" to cancel.';
-    }
-    return undefined;
-}
-
-// Waits up to waitMs. With idleMs, returns as soon as the session has produced no output for idleMs,
-// which is when Claude Code has finished a turn or is waiting for input such as a permission prompt.
-async function waitForSession(session: ClaudeSession, waitMs: number, idleMs?: number): Promise<void> {
-    const startedAt = Date.now();
-    while (Date.now() - startedAt < waitMs && session.exitCode === undefined) {
-        const now = Date.now();
-        if (idleMs && now - startedAt >= idleMs && now - session.lastOutputAt >= idleMs) return;
-        await sleep(Math.min(100, waitMs - (now - startedAt)));
-    }
-}
-
-async function sessionStatus(session: ClaudeSession, view: OutputView, maxChars?: number): Promise<Record<string, unknown>> {
-    return {
-        sessionId: session.id,
-        running: session.exitCode === undefined,
-        exitCode: session.exitCode,
-        exitSignal: session.exitSignal,
-        idleMs: Date.now() - session.lastOutputAt,
-        hint: await sessionHint(session),
-        view,
-        output: await sessionOutput(session, view, maxChars),
-    };
-}
-
-function killSession(session: ClaudeSession): void {
-    try { session.process.kill(); } catch { /* already exited */ }
-    session.terminal.dispose();
-}
-
-function controlSequence(name: string): string {
-    switch (name) {
-        case 'enter': return '\r';
-        case 'escape': return '\x1b';
-        case 'tab': return '\t';
-        case 'shift-tab': return '\x1b[Z';
-        case 'backspace': return '\x7f';
-        case 'ctrl-c': return '\x03';
-        case 'ctrl-d': return '\x04';
-        case 'ctrl-l': return '\x0c';
-        case 'up': return '\x1b[A';
-        case 'down': return '\x1b[B';
-        case 'right': return '\x1b[C';
-        case 'left': return '\x1b[D';
-        default: throw new Error(`Unsupported control key: ${name}`);
-    }
-}
-
-function runProcess(command: string, args: string[], opts: {
+interface Session {
+    id: string;
     cwd: string;
-    timeoutMs: number;
-    input?: string;
-}): Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string; timedOut: boolean }> {
-    return new Promise((resolve, reject) => {
-        const child = spawnChild(command, args, {
-            cwd: opts.cwd,
-            shell: false,
-            env: childEnv(),
-            windowsHide: true,
-        });
+    createdAt: string;
+    approvals: Approvals;
+    model?: string;
+    query: Query;
+    input: MessageQueue;
+    // User messages sent whose turn has not finished yet.
+    outstanding: Set<string>;
+    pending: Map<string, PendingRequest>;
+    nextRequest: number;
+    events: SessionEvent[];
+    nextSeq: number;
+    readSeq: number;
+    lastResult?: Record<string, unknown>;
+    closed: boolean;
+    error?: string;
+    stderr: string[];
+    listeners: Set<() => void>;
+}
 
-        let stdout = '';
-        let stderr = '';
-        let timedOut = false;
-        let killTimer: NodeJS.Timeout | undefined;
-        const timer = setTimeout(() => {
-            timedOut = true;
-            child.kill('SIGTERM');
-            killTimer = setTimeout(() => child.kill('SIGKILL'), 5_000);
-        }, opts.timeoutMs);
+const sessions = new Map<string, Session>();
 
-        child.stdout?.on('data', chunk => {
-            stdout += chunk.toString('utf8');
-        });
-        child.stderr?.on('data', chunk => {
-            stderr += chunk.toString('utf8');
-        });
-        child.on('error', err => {
+function sessionState(s: Session): SessionState {
+    if (s.closed) return 'closed';
+    if (s.pending.size) return 'needs_response';
+    if (s.outstanding.size) return 'running';
+    return 'idle';
+}
+
+function notify(s: Session): void {
+    for (const listener of [...s.listeners]) listener();
+}
+
+function addEvent(s: Session, event: EventData): void {
+    s.events.push({ seq: s.nextSeq++, ...event });
+    if (s.events.length > MAX_EVENTS) s.events.splice(0, s.events.length - MAX_EVENTS);
+}
+
+// Resolves once the session stops running (turn over, needs a response, or closed), or after ms.
+function waitForSettled(s: Session, ms: number): Promise<void> {
+    if (ms <= 0 || sessionState(s) !== 'running') return Promise.resolve();
+    return new Promise(resolve => {
+        const done = () => {
             clearTimeout(timer);
-            clearTimeout(killTimer);
-            reject(err);
-        });
-        child.on('close', (code, signal) => {
-            clearTimeout(timer);
-            clearTimeout(killTimer);
-            resolve({ code, signal, stdout, stderr, timedOut });
-        });
-
-        // Always close stdin: claude -p otherwise waits several seconds for piped input that never comes.
-        child.stdin?.on('error', () => { /* child exited before reading stdin */ });
-        child.stdin?.end(opts.input ?? '');
+            s.listeners.delete(check);
+            resolve();
+        };
+        const check = () => { if (sessionState(s) !== 'running') done(); };
+        const timer = setTimeout(done, ms);
+        s.listeners.add(check);
     });
 }
 
-function jsonText(value: unknown): string {
-    return JSON.stringify(value, null, 2);
+function summarizeToolInput(tool: string, input: unknown): string {
+    const obj = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+    const pick = (key: string) => (typeof obj[key] === 'string' ? obj[key] as string : undefined);
+    const short = pick('command') ?? pick('file_path') ?? pick('pattern') ?? pick('url') ?? pick('description');
+    return truncate(short ?? JSON.stringify(obj), 300);
+}
+
+function blockText(content: unknown): string {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+        return content.map(b => (b && typeof b === 'object' && 'text' in b && typeof b.text === 'string' ? b.text : '')).join('\n');
+    }
+    return '';
+}
+
+function summarizeResult(r: SDKResultMessage): Record<string, unknown> {
+    const success = r.subtype === 'success';
+    return {
+        subtype: r.subtype,
+        is_error: r.is_error,
+        result: success ? r.result : undefined,
+        structured_output: success ? r.structured_output : undefined,
+        errors: success ? undefined : r.errors,
+        stop_reason: r.stop_reason,
+        num_turns: r.num_turns,
+        duration_ms: r.duration_ms,
+        total_cost_usd: r.total_cost_usd,
+        permission_denials: r.permission_denials.length
+            ? r.permission_denials.map(d => ({ tool: d.tool_name, input: summarizeToolInput(d.tool_name, d.tool_input) }))
+            : undefined,
+    };
+}
+
+function handleMessage(s: Session, msg: SDKMessage): void {
+    switch (msg.type) {
+        case 'system':
+            if (msg.subtype === 'init') {
+                // Claude Code repeats init on every turn; report it once, and again only if the model changes.
+                if (s.model !== msg.model) {
+                    addEvent(s, { type: 'init', model: msg.model, permission_mode: msg.permissionMode, claude_code_version: msg.claude_code_version });
+                }
+                s.model = msg.model;
+            } else if (msg.subtype === 'session_state_changed' && msg.state === 'idle') {
+                s.outstanding.clear();
+            }
+            break;
+        case 'assistant':
+            // Subagent internals are noise for the caller; their outcome arrives as the parent's tool result.
+            if (msg.parent_tool_use_id) break;
+            for (const block of msg.message.content) {
+                if (block.type === 'text' && block.text.trim()) {
+                    addEvent(s, { type: 'assistant', text: truncate(block.text, MAX_EVENT_TEXT) });
+                } else if (block.type === 'tool_use') {
+                    addEvent(s, { type: 'tool_use', tool: block.name, tool_use_id: block.id, input: summarizeToolInput(block.name, block.input) });
+                }
+            }
+            if (msg.error) addEvent(s, { type: 'error', error: msg.error });
+            break;
+        case 'user': {
+            if (msg.parent_tool_use_id) break;
+            const content = msg.message.content;
+            if (!Array.isArray(content)) break;
+            for (const block of content) {
+                if (block.type === 'tool_result' && block.is_error) {
+                    addEvent(s, { type: 'tool_error', tool_use_id: block.tool_use_id, text: truncate(blockText(block.content), 500) });
+                }
+            }
+            break;
+        }
+        case 'result': {
+            s.lastResult = summarizeResult(msg);
+            // The final answer is in result; drop its copy from the events.
+            const last = s.events[s.events.length - 1];
+            if (msg.subtype === 'success' && msg.result && last?.type === 'assistant') s.events.pop();
+            addEvent(s, { type: 'result', subtype: msg.subtype, is_error: msg.is_error });
+            const finished = msg.user_message_uuids ?? (msg.user_message_uuid ? [msg.user_message_uuid] : []);
+            const known = finished.filter(id => s.outstanding.has(id));
+            if (known.length) {
+                for (const id of known) s.outstanding.delete(id);
+            } else {
+                const oldest = s.outstanding.values().next();
+                if (!oldest.done) s.outstanding.delete(oldest.value);
+            }
+            break;
+        }
+        default:
+            return;
+    }
+    notify(s);
+}
+
+async function consume(s: Session): Promise<void> {
+    try {
+        for await (const msg of s.query) handleMessage(s, msg);
+    } catch (err) {
+        s.error = errorMessage(err);
+        if (s.stderr.length) s.error += `\nstderr:\n${s.stderr.join('\n')}`;
+    } finally {
+        s.closed = true;
+        s.outstanding.clear();
+        for (const req of [...s.pending.values()]) req.resolve({ behavior: 'deny', message: 'The session was closed.' });
+        addEvent(s, { type: 'closed', error: s.error });
+        notify(s);
+    }
+}
+
+function sendMessage(s: Session, text: string): void {
+    if (s.closed) throw new Error(`Session ${s.id} is closed`);
+    const uuid = randomUUID();
+    s.outstanding.add(uuid);
+    try {
+        s.input.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid });
+    } catch (err) {
+        s.outstanding.delete(uuid);
+        throw err;
+    }
+}
+
+function describeRequest(req: PendingRequest): Record<string, unknown> {
+    return {
+        request_id: req.id,
+        tool: req.toolName,
+        title: req.title,
+        description: req.description,
+        reason: req.reason,
+        blocked_path: req.blockedPath,
+        questions: req.toolName === 'AskUserQuestion' ? req.input.questions : undefined,
+        input: req.toolName === 'AskUserQuestion' ? undefined : truncate(JSON.stringify(req.input), 4_000),
+        can_always_allow: req.suggestions?.length ? true : undefined,
+        created_at: req.createdAt,
+    };
+}
+
+// Returns the session's state plus the events since the previous snapshot, newest kept within maxChars.
+function snapshot(s: Session, maxChars = DEFAULT_EVENT_CHARS): Record<string, unknown> {
+    const fresh = s.events.filter(e => e.seq > s.readSeq);
+    s.readSeq = s.nextSeq - 1;
+    const events: EventData[] = [];
+    let used = 0;
+    for (let i = fresh.length - 1; i >= 0; i--) {
+        const { seq: _seq, ...event } = fresh[i];
+        const size = JSON.stringify(event).length;
+        if (events.length && used + size > maxChars) break;
+        events.unshift(event);
+        used += size;
+    }
+    const state = sessionState(s);
+    return {
+        session_id: s.id,
+        state,
+        model: s.model,
+        cwd: s.cwd,
+        pending_requests: s.pending.size ? [...s.pending.values()].map(describeRequest) : undefined,
+        events,
+        omitted_events: fresh.length > events.length ? fresh.length - events.length : undefined,
+        result: state === 'idle' || state === 'closed' ? s.lastResult : undefined,
+        error: s.error,
+    };
+}
+
+const permissionModes = ['default', 'acceptEdits', 'plan', 'dontAsk', 'auto', 'bypassPermissions'] as const;
+
+const startShape = {
+    prompt: z.string().min(1).describe('The task or message for Claude.'),
+    cwd: z.string().optional().describe('Working directory Claude works in. Defaults to this server\'s working directory.'),
+    model: z.string().optional().describe('Model alias or ID, for example "opus", "sonnet" or "claude-opus-5-5". Defaults to the Claude Code default.'),
+    effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional().describe('How much effort Claude puts into the work.'),
+    permission_mode: z.enum(permissionModes).optional().describe('Permission mode. "acceptEdits" lets Claude edit files without asking, "plan" only plans, "dontAsk" denies anything not pre-approved, "auto" has a classifier decide, "bypassPermissions" allows everything (only in an isolated environment the user approved). Defaults to the user\'s Claude Code settings.'),
+    approvals: z.enum(['caller', 'none']).optional().describe('Who answers permission prompts and questions Claude asks. "caller": the session pauses with state "needs_response" and you answer with claude_session_respond. "none": anything not allowed by permission_mode, allowed_tools or settings is denied automatically.'),
+    allowed_tools: z.array(z.string()).optional().describe('Permission rules that run without asking, for example ["Read", "Edit", "Bash(npm test:*)"].'),
+    disallowed_tools: z.array(z.string()).optional().describe('Tools or rules that are always denied, for example ["WebFetch", "Bash(git push:*)"].'),
+    tools: z.array(z.string()).optional().describe('Restrict the built-in tools to this list, for example ["Read", "Grep", "Glob"]. [] disables all built-in tools.'),
+    add_dirs: z.array(z.string()).optional().describe('Additional directories Claude may access.'),
+    system_prompt: z.string().optional().describe('Replace Claude Code\'s system prompt entirely.'),
+    append_system_prompt: z.string().optional().describe('Text appended to Claude Code\'s system prompt.'),
+    agent: z.string().optional().describe('Name of a Claude Code agent (from .claude/agents or settings) to run the main conversation as.'),
+    mcp_servers: z.record(z.string(), z.record(z.string(), z.unknown())).optional().describe('Extra MCP servers for Claude, keyed by name, in Claude Code\'s .mcp.json format.'),
+    settings: z.union([z.string(), z.record(z.string(), z.unknown())]).optional().describe('Claude Code settings: a settings file path or a settings object, applied on top of the user\'s settings.'),
+    setting_sources: z.array(z.enum(['user', 'project', 'local'])).optional().describe('Which settings files to load. Defaults to all, like Claude Code. [] loads none (no CLAUDE.md, hooks or project permissions).'),
+    max_turns: z.number().int().min(1).optional().describe('Maximum agentic turns before Claude stops.'),
+    max_budget_usd: z.number().positive().optional().describe('Stop once API spend reaches this many US dollars.'),
+    output_schema: z.record(z.string(), z.unknown()).optional().describe('JSON Schema for the final answer. The result then carries structured_output matching it.'),
+    resume: z.string().optional().describe('Session ID of an earlier conversation to continue, including one from a previous run of this server.'),
+    fork_session: z.boolean().optional().describe('With resume: continue in a new session ID and leave the original conversation unchanged.'),
+    claude_executable: z.string().optional().describe('Path to a Claude Code executable to use instead of the one bundled with the Agent SDK. Defaults to CLAUDE_CODE_CLI_PATH.'),
+};
+
+type StartParams = {
+    [K in keyof typeof startShape]: z.infer<(typeof startShape)[K]>;
+};
+
+function openSession(p: StartParams, defaultApprovals: Approvals): Session {
+    let id: string;
+    let sessionId: string | undefined;
+    if (p.resume && !p.fork_session) {
+        id = p.resume;
+    } else {
+        id = randomUUID();
+        sessionId = id;
+    }
+    if (sessions.has(id)) {
+        throw new Error(`Session ${id} is already open in this server. Use claude_session_send to continue it.`);
+    }
+
+    const cwd = resolveCwd(p.cwd);
+    const approvals = p.approvals ?? defaultApprovals;
+    const input = new MessageQueue();
+    const stderr: string[] = [];
+    let session: Session | undefined;
+
+    const canUseTool: CanUseTool = (toolName, toolInput, opts) => new Promise<PermissionResult>(resolve => {
+        const s = session!;
+        const reqId = `r${++s.nextRequest}`;
+        const finish = (result: PermissionResult) => {
+            if (!s.pending.delete(reqId)) return;
+            resolve(result);
+            notify(s);
+        };
+        s.pending.set(reqId, {
+            id: reqId,
+            toolName,
+            input: toolInput,
+            title: opts.title,
+            description: opts.description,
+            reason: opts.decisionReason,
+            blockedPath: opts.blockedPath,
+            suggestions: opts.suggestions,
+            createdAt: new Date().toISOString(),
+            resolve: finish,
+        });
+        opts.signal.addEventListener('abort', () => finish({ behavior: 'deny', message: 'The request was cancelled.' }), { once: true });
+        addEvent(s, { type: 'needs_response', request_id: reqId, tool: toolName });
+        notify(s);
+    });
+
+    const options: Options = {
+        cwd,
+        env: childEnv(),
+        model: p.model,
+        effort: p.effort,
+        permissionMode: p.permission_mode as PermissionMode | undefined,
+        allowDangerouslySkipPermissions: p.permission_mode === 'bypassPermissions' ? true : undefined,
+        allowedTools: p.allowed_tools,
+        disallowedTools: p.disallowed_tools,
+        tools: p.tools,
+        additionalDirectories: p.add_dirs?.map(dir => path.resolve(cwd, dir)),
+        systemPrompt: p.system_prompt !== undefined
+            ? { type: 'custom', prompt: p.system_prompt, snapshot: true }
+            : { type: 'preset', preset: 'claude_code', append: p.append_system_prompt, snapshot: true },
+        agent: p.agent,
+        mcpServers: p.mcp_servers as Options['mcpServers'],
+        settings: p.settings as Options['settings'],
+        settingSources: p.setting_sources,
+        maxTurns: p.max_turns,
+        maxBudgetUsd: p.max_budget_usd,
+        outputFormat: p.output_schema ? { type: 'json_schema', schema: p.output_schema } : undefined,
+        resume: p.resume,
+        forkSession: p.resume ? p.fork_session : undefined,
+        sessionId,
+        pathToClaudeCodeExecutable: claudeExecutable(p.claude_executable),
+        stderr: data => {
+            stderr.push(...data.split('\n').filter(line => line.trim()));
+            if (stderr.length > STDERR_LINES) stderr.splice(0, stderr.length - STDERR_LINES);
+        },
+        ...(approvals === 'caller' ? { canUseTool } : { permissionPrompts: 'none' as const }),
+    };
+
+    session = {
+        id,
+        cwd,
+        createdAt: new Date().toISOString(),
+        approvals,
+        query: query({ prompt: input, options }),
+        input,
+        outstanding: new Set(),
+        pending: new Map(),
+        nextRequest: 0,
+        events: [],
+        nextSeq: 1,
+        readSeq: 0,
+        closed: false,
+        stderr,
+        listeners: new Set(),
+    };
+    sessions.set(id, session);
+    void consume(session);
+    sendMessage(session, p.prompt);
+    return session;
+}
+
+function closeSession(s: Session): void {
+    s.input.end();
+    try { s.query.close(); } catch { /* already closed */ }
+    sessions.delete(s.id);
+}
+
+function getSession(id: string): Session {
+    const s = sessions.get(id);
+    if (!s) throw new Error(`Unknown session ${id}. It may have been closed or this server restarted; pass it as resume to claude_session_start to continue the conversation.`);
+    return s;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    return Promise.race([
+        promise,
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms} ms`)), ms); }),
+    ]).finally(() => clearTimeout(timer));
 }
 
 const server = new McpServer({
     name: 'Claude Code Terminal',
     version: pkg.version,
     title: 'Claude Code Terminal',
-    description: 'Start and control Anthropic Claude Code CLI coding sessions.',
+    description: 'Delegate coding tasks to Claude through the Claude Agent SDK.',
     icons: [{ src: `https://unpkg.com/${pkg.name}@${pkg.version}/icon.png`, mimeType: 'image/png' }],
 }, {
-    instructions: `Two ways to run Claude Code:
-- claude_print runs one task with claude -p and blocks until it finishes or timeout_ms passes. It cannot answer permission prompts, so grant what the task needs up front with permission_mode (for example acceptEdits) or allowed_tools; otherwise tool calls are denied and the run may end without doing the work. For a follow-up in the same conversation, use output_format "json", read session_id from the result, and pass it as resume in the next call.
-- start_claude_session opens an interactive session for multi-step work, steering, or answering prompts. Drive it with send_claude_input and read_claude_session, and set until_idle_ms (about 3000) with a generous wait (read_after_ms or wait_ms, up to 600000) so a call returns once Claude Code finishes its turn instead of after a fixed delay. Idle also means it may be waiting on a permission or choice prompt: read the screen and answer with control keys (up, down, enter, escape). If the result has a hint, follow it; in an untrusted folder the first screen is a trust dialog.
+    instructions: `Hand work to Claude, a coding agent with file, shell and web tools, running through the Claude Agent SDK.
 
-The "screen" view shows only the visible terminal; use "scrollback" for history since the last clear. Sessions live only in this MCP process: stop finished sessions with stop_claude_session, and after a restart continue a conversation with resume instead of the old session_id. Check check_claude_cli first if the CLI may be missing or logged out. dangerously_skip_permissions and permission_mode bypassPermissions remove all safety prompts; use them only when the user asked for that in an isolated environment.`,
+- claude_run: give Claude a task and get its final answer. Nobody answers permission prompts, so grant what the task needs with permission_mode (for example acceptEdits) or allowed_tools; anything else is denied and listed in result.permission_denials. The result has a session_id: pass it as resume to claude_run or claude_session_start for a follow-up in the same conversation.
+- claude_session_start opens a live session for multi-step work. Each call waits until Claude's turn is over (state "idle", with result), Claude needs you (state "needs_response"), or wait_ms passes (state "running": call claude_session_wait). Follow up with claude_session_send.
+- With approvals "caller" (the default for sessions), permission prompts and questions Claude asks come to you as pending_requests. Answer each with claude_session_respond: allow or deny, and for an AskUserQuestion request, allow with answers.
+
+Every session result lists the events since your previous call: Claude's text, tool calls and errors. Close sessions you no longer need with claude_session_close; conversations stay on disk and can be resumed. Use permission_mode bypassPermissions only when the user asked for it in an isolated environment.`,
 });
 
-const permissionModeSchema = z.enum(['default', 'manual', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']);
-const outputFormatSchema = z.enum(['text', 'json', 'stream-json']);
-const inputFormatSchema = z.enum(['text', 'stream-json']);
-const outputViewSchema = z.enum(['screen', 'scrollback', 'raw']);
-const outputViewDescription = 'How to return terminal output: "screen" renders the visible terminal as plain text, "scrollback" renders the history since the last clear as plain text, "raw" returns the unprocessed PTY stream including ANSI escape codes.';
-const idleDescription = 'Return early once the session has produced no output for this many milliseconds, usually meaning Claude Code finished its turn or is waiting for input. 0 disables early return.';
+const waitShape = (defaultMs: number) => z.number().int().min(0).max(MAX_WAIT_MS).optional().default(defaultMs)
+    .describe('Maximum milliseconds to wait for Claude\'s turn to end or for Claude to need a response. 0 returns at once.');
+const maxCharsShape = z.number().int().min(500).max(200_000).optional().default(DEFAULT_EVENT_CHARS)
+    .describe('Maximum characters of events to return; the newest are kept.');
+const sessionIdShape = z.string().describe('Session ID returned by claude_run or claude_session_start.');
 
 server.registerTool(
-    'check_claude_cli',
+    'claude_check',
     {
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        description: 'Check whether the Claude Code CLI is available and report its version and authentication status.',
+        description: 'Check that Claude can start: reports the Claude Code version, the account or API key in use, and the available models and agents. Makes no model request.',
         inputSchema: {
-            claude_command: z.string().optional().describe('Claude executable path or command name. Defaults to CLAUDE_CODE_CLI_PATH or claude.'),
+            cwd: z.string().optional().describe('Working directory to check from. Defaults to this server\'s working directory.'),
+            claude_executable: startShape.claude_executable,
         },
     },
-    async ({ claude_command }) => {
+    async ({ cwd, claude_executable }) => {
+        const input = new MessageQueue();
+        let q: Query | undefined;
         try {
-            const command = claudeCommand(claude_command);
-            const version = await runProcess(command, ['--version'], {
-                cwd: process.cwd(),
-                timeoutMs: 10_000,
+            q = query({
+                prompt: input,
+                options: {
+                    cwd: resolveCwd(cwd),
+                    env: childEnv(),
+                    pathToClaudeCodeExecutable: claudeExecutable(claude_executable),
+                    permissionPrompts: 'none',
+                    persistSession: false,
+                },
             });
-            const auth = await runProcess(command, ['auth', 'status', '--text'], {
-                cwd: process.cwd(),
-                timeoutMs: 10_000,
-            }).catch(err => ({
-                code: null,
-                signal: null,
-                stdout: '',
-                stderr: err instanceof Error ? err.message : String(err),
+            const drain = q;
+            void (async () => { try { for await (const _ of drain) { /* discard */ } } catch { /* reported below */ } })();
+            const init = await withTimeout(q.initializationResult(), 60_000, 'Starting Claude Code');
+            return textResult({
+                sdk: pkg.name,
+                claude_code_version: init.claude_code_version,
+                account: init.account,
+                models: init.models.map(m => ({ value: m.value, name: m.displayName })),
+                agents: init.agents.map(a => a.name),
+            });
+        } catch (err) {
+            return textResult(`Claude could not start: ${errorMessage(err)}`, true);
+        } finally {
+            input.end();
+            q?.close();
+        }
+    },
+);
+
+server.registerTool(
+    'claude_run',
+    {
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+        description: 'Give Claude a task and wait for its final answer. By default no one answers permission prompts, so grant tools up front with permission_mode or allowed_tools. If the task outlasts timeout_ms, or approvals is "caller" and Claude needs a response, the session stays open and you continue with the claude_session_* tools.',
+        inputSchema: {
+            ...startShape,
+            timeout_ms: waitShape(DEFAULT_RUN_TIMEOUT_MS),
+            max_chars: maxCharsShape,
+        },
+    },
+    async ({ timeout_ms, max_chars, ...params }) => {
+        try {
+            const s = openSession(params, 'none');
+            await waitForSettled(s, timeout_ms);
+            const state = sessionState(s);
+            const result = snapshot(s, max_chars);
+            if (state === 'idle' || state === 'closed') {
+                closeSession(s);
+                return textResult(result, state === 'closed' || s.lastResult?.is_error === true);
+            }
+            return textResult({ ...result, note: state === 'running' ? 'Still running: call claude_session_wait.' : 'Claude needs a response: call claude_session_respond.' });
+        } catch (err) {
+            return textResult(`claude_run failed: ${errorMessage(err)}`, true);
+        }
+    },
+);
+
+server.registerTool(
+    'claude_session_start',
+    {
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+        description: 'Open a live Claude session with a first message and wait for the turn to end or for Claude to need a response. Permission prompts and questions come back as pending_requests unless approvals is "none".',
+        inputSchema: {
+            ...startShape,
+            wait_ms: waitShape(DEFAULT_SESSION_WAIT_MS),
+            max_chars: maxCharsShape,
+        },
+    },
+    async ({ wait_ms, max_chars, ...params }) => {
+        try {
+            const s = openSession(params, 'caller');
+            await waitForSettled(s, wait_ms);
+            return textResult(snapshot(s, max_chars));
+        } catch (err) {
+            return textResult(`Failed to start session: ${errorMessage(err)}`, true);
+        }
+    },
+);
+
+server.registerTool(
+    'claude_session_send',
+    {
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+        description: 'Send a follow-up message to a live session and wait for the turn to end or for Claude to need a response. A message sent while Claude is still working is queued for after the current turn.',
+        inputSchema: {
+            session_id: sessionIdShape,
+            prompt: z.string().min(1).describe('The message for Claude.'),
+            permission_mode: z.enum(permissionModes).optional().describe('Switch the permission mode before sending.'),
+            model: z.string().optional().describe('Switch the model before sending.'),
+            wait_ms: waitShape(DEFAULT_SESSION_WAIT_MS),
+            max_chars: maxCharsShape,
+        },
+    },
+    async ({ session_id, prompt, permission_mode, model, wait_ms, max_chars }) => {
+        try {
+            const s = getSession(session_id);
+            if (permission_mode) await s.query.setPermissionMode(permission_mode as PermissionMode);
+            if (model) await s.query.setModel(model);
+            sendMessage(s, prompt);
+            await waitForSettled(s, wait_ms);
+            return textResult(snapshot(s, max_chars));
+        } catch (err) {
+            return textResult(`Failed to send message: ${errorMessage(err)}`, true);
+        }
+    },
+);
+
+server.registerTool(
+    'claude_session_wait',
+    {
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+        description: 'Wait for a live session\'s turn to end or for Claude to need a response, then return its state and the events since your previous call. Returns at once if Claude is not running.',
+        inputSchema: {
+            session_id: sessionIdShape,
+            wait_ms: waitShape(DEFAULT_SESSION_WAIT_MS),
+            max_chars: maxCharsShape,
+        },
+    },
+    async ({ session_id, wait_ms, max_chars }) => {
+        try {
+            const s = getSession(session_id);
+            await waitForSettled(s, wait_ms);
+            return textResult(snapshot(s, max_chars));
+        } catch (err) {
+            return textResult(errorMessage(err), true);
+        }
+    },
+);
+
+server.registerTool(
+    'claude_session_respond',
+    {
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+        description: 'Answer a pending request from a session: allow or deny a tool call, or answer a question Claude asked (AskUserQuestion: decision "allow" with answers). Then wait like claude_session_wait.',
+        inputSchema: {
+            session_id: sessionIdShape,
+            request_id: z.string().describe('request_id from pending_requests.'),
+            decision: z.enum(['allow', 'deny']),
+            message: z.string().optional().describe('With deny: the reason or what to do instead, shown to Claude.'),
+            interrupt: z.boolean().optional().default(false).describe('With deny: also stop Claude\'s current turn.'),
+            answers: z.record(z.string(), z.string()).optional().describe('For AskUserQuestion: question text mapped to the chosen option label, or your own answer. Separate several choices with commas.'),
+            updated_input: z.record(z.string(), z.unknown()).optional().describe('With allow: replacement input for the tool call.'),
+            always_allow: z.boolean().optional().default(false).describe('With allow: also allow matching calls for the rest of this session, when the request has can_always_allow.'),
+            wait_ms: waitShape(DEFAULT_SESSION_WAIT_MS),
+            max_chars: maxCharsShape,
+        },
+    },
+    async ({ session_id, request_id, decision, message, interrupt, answers, updated_input, always_allow, wait_ms, max_chars }) => {
+        try {
+            const s = getSession(session_id);
+            const req = s.pending.get(request_id);
+            if (!req) throw new Error(`No pending request ${request_id} in session ${session_id}`);
+            if (decision === 'allow') {
+                let updatedInput = updated_input ?? req.input;
+                if (answers) updatedInput = { ...updatedInput, answers };
+                req.resolve({
+                    behavior: 'allow',
+                    updatedInput,
+                    // Keep "always allow" to this session instead of writing it to the user's settings files.
+                    updatedPermissions: always_allow && req.suggestions?.length
+                        ? req.suggestions.map(update => ({ ...update, destination: 'session' }) as PermissionUpdate)
+                        : undefined,
+                });
+            } else {
+                req.resolve({ behavior: 'deny', message: message || 'The calling agent denied this request.', interrupt });
+            }
+            await waitForSettled(s, wait_ms);
+            return textResult(snapshot(s, max_chars));
+        } catch (err) {
+            return textResult(`Failed to respond: ${errorMessage(err)}`, true);
+        }
+    },
+);
+
+server.registerTool(
+    'claude_session_interrupt',
+    {
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+        description: 'Stop Claude\'s current turn. The session stays open for further messages.',
+        inputSchema: {
+            session_id: sessionIdShape,
+            wait_ms: waitShape(15_000),
+            max_chars: maxCharsShape,
+        },
+    },
+    async ({ session_id, wait_ms, max_chars }) => {
+        try {
+            const s = getSession(session_id);
+            await s.query.interrupt();
+            await waitForSettled(s, wait_ms);
+            return textResult(snapshot(s, max_chars));
+        } catch (err) {
+            return textResult(`Failed to interrupt: ${errorMessage(err)}`, true);
+        }
+    },
+);
+
+server.registerTool(
+    'claude_session_close',
+    {
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+        description: 'Close a live session and stop its Claude process. The conversation stays on disk; pass its session_id as resume to continue later.',
+        inputSchema: { session_id: sessionIdShape },
+    },
+    async ({ session_id }) => {
+        try {
+            const s = getSession(session_id);
+            const wasRunning = sessionState(s) !== 'idle' && !s.closed;
+            closeSession(s);
+            return textResult(`Closed session ${session_id}${wasRunning ? ' (its turn was stopped)' : ''}.`);
+        } catch (err) {
+            return textResult(errorMessage(err), true);
+        }
+    },
+);
+
+server.registerTool(
+    'claude_session_list',
+    {
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        description: 'List the live sessions in this server and, with saved_dir, the saved conversations for a project directory that can be resumed.',
+        inputSchema: {
+            saved_dir: z.string().optional().describe('Project directory whose saved conversations to list.'),
+            limit: z.number().int().min(1).max(200).optional().default(20).describe('Maximum saved conversations to list, newest first.'),
+        },
+    },
+    async ({ saved_dir, limit }) => {
+        try {
+            const live = [...sessions.values()].map(s => ({
+                session_id: s.id,
+                state: sessionState(s),
+                cwd: s.cwd,
+                model: s.model,
+                approvals: s.approvals,
+                created_at: s.createdAt,
+                pending_requests: s.pending.size || undefined,
             }));
-            return {
-                content: [{ type: 'text', text: jsonText({ command, available: version.code === 0, version: version.stdout.trim() || version.stderr.trim(), authStatus: auth.stdout.trim() || auth.stderr.trim(), authExitCode: auth.code }) }],
-                isError: version.code !== 0,
-            };
+            const saved = saved_dir
+                ? (await listSessions({ dir: resolveCwd(saved_dir), limit })).map(info => ({
+                    session_id: info.sessionId,
+                    title: info.customTitle ?? info.summary,
+                    first_prompt: info.firstPrompt ? truncate(info.firstPrompt, 200) : undefined,
+                    git_branch: info.gitBranch,
+                    last_modified: new Date(info.lastModified).toISOString(),
+                }))
+                : undefined;
+            return textResult({ live, saved });
         } catch (err) {
-            return {
-                content: [{ type: 'text', text: `Claude Code CLI check failed: ${err instanceof Error ? err.message : String(err)}` }],
-                isError: true,
-            };
+            return textResult(`Failed to list sessions: ${errorMessage(err)}`, true);
         }
     },
-);
-
-server.registerTool(
-    'claude_print',
-    {
-        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-        description: 'Run Claude Code non-interactively with claude -p and return stdout/stderr. This is best for one-shot tasks or scripted automation. Use output_format "json" to get a session_id, then pass it as resume to continue the same conversation in a later call. Print mode cannot answer permission prompts, so grant tools up front with allowed_tools or permission_mode.',
-        inputSchema: {
-            prompt: z.string().min(1).describe('Task prompt to pass to claude -p.'),
-            cwd: z.string().optional().describe('Working directory for the Claude run. Defaults to this MCP process working directory.'),
-            claude_command: z.string().optional().describe('Claude executable path or command name. Defaults to CLAUDE_CODE_CLI_PATH or claude.'),
-            model: z.string().optional().describe('Optional model override, passed as --model.'),
-            agent: z.string().optional().describe('Optional Claude Code agent override, passed as --agent.'),
-            effort: z.string().optional().describe('Optional effort level (low, medium, high, xhigh, max), passed as --effort.'),
-            permission_mode: permissionModeSchema.optional().describe('Permission mode, passed as --permission-mode.'),
-            add_dirs: z.array(z.string()).optional().default([]).describe('Additional directories to grant access with --add-dir.'),
-            allowed_tools: z.array(z.string()).optional().default([]).describe('Tools that can run without prompting, passed as --allowedTools.'),
-            disallowed_tools: z.array(z.string()).optional().default([]).describe('Tool deny rules, passed as --disallowedTools.'),
-            tools: z.string().optional().describe('Restrict built-in tools, passed as --tools.'),
-            mcp_config: z.array(z.string()).optional().default([]).describe('MCP config JSON paths or inline strings, passed as --mcp-config.'),
-            settings: z.string().optional().describe('Settings JSON path or inline string, passed as --settings.'),
-            system_prompt: z.string().optional().describe('Replace the default system prompt.'),
-            append_system_prompt: z.string().optional().describe('Append text to the default system prompt.'),
-            resume: z.string().optional().describe('Session ID of an earlier run to continue, passed as --resume.'),
-            continue_conversation: z.boolean().optional().default(false).describe('Continue the most recent conversation in cwd, passed as --continue.'),
-            output_format: outputFormatSchema.optional().default('text').describe('Print mode output format: text, json, or stream-json.'),
-            input_format: inputFormatSchema.optional().default('text').describe('Input format for stdin.'),
-            json_schema: z.string().optional().describe('JSON Schema the final result must conform to, passed as --json-schema.'),
-            max_turns: z.number().int().min(1).max(100).optional().describe('Maximum agentic turns for print mode.'),
-            max_budget_usd: z.number().positive().optional().describe('Maximum dollar amount to spend on API calls, passed as --max-budget-usd.'),
-            verbose: z.boolean().optional().default(false).describe('Enable verbose output.'),
-            bare: z.boolean().optional().default(false).describe('Use bare mode for faster scripted calls.'),
-            safe_mode: z.boolean().optional().default(false).describe('Start with customizations disabled.'),
-            dangerously_skip_permissions: z.boolean().optional().default(false).describe('Pass --dangerously-skip-permissions. Use only in isolated trusted environments.'),
-            stdin: z.string().optional().describe('Optional stdin context to pipe to claude -p.'),
-            timeout_ms: z.number().int().min(1_000).max(3_600_000).optional().default(600_000).describe('Maximum runtime in milliseconds. Output produced before the timeout is still returned.'),
-        },
-    },
-    async ({ prompt, cwd, claude_command, model, agent, effort, permission_mode, add_dirs, allowed_tools, disallowed_tools, tools, mcp_config, settings, system_prompt, append_system_prompt, resume, continue_conversation, output_format, input_format, json_schema, max_turns, max_budget_usd, verbose, bare, safe_mode, dangerously_skip_permissions, stdin, timeout_ms }) => {
-        try {
-            const resolvedCwd = resolveCwd(cwd);
-            const command = claudeCommand(claude_command);
-            const args = ['-p'];
-            appendCommonClaudeArgs(args, {
-                model,
-                agent,
-                effort,
-                permissionMode: permission_mode,
-                addDirs: add_dirs,
-                allowedTools: allowed_tools,
-                disallowedTools: disallowed_tools,
-                tools,
-                mcpConfig: mcp_config,
-                settings,
-                systemPrompt: system_prompt,
-                appendSystemPrompt: append_system_prompt,
-                resume,
-                continueConversation: continue_conversation,
-                dangerouslySkipPermissions: dangerously_skip_permissions,
-                bare,
-                safeMode: safe_mode,
-                verbose,
-            });
-            if (output_format) args.push('--output-format', output_format);
-            if (input_format) args.push('--input-format', input_format);
-            if (json_schema) args.push('--json-schema', json_schema);
-            if (max_turns !== undefined) args.push('--max-turns', String(max_turns));
-            if (max_budget_usd !== undefined) args.push('--max-budget-usd', String(max_budget_usd));
-            appendPrompt(args, prompt);
-
-            const result = await runProcess(command, args, { cwd: resolvedCwd, timeoutMs: timeout_ms, input: stdin });
-            return {
-                content: [{
-                    type: 'text',
-                    text: jsonText({
-                        command,
-                        args,
-                        cwd: resolvedCwd,
-                        exitCode: result.code,
-                        signal: result.signal,
-                        timedOut: result.timedOut || undefined,
-                        stdout: result.stdout,
-                        stderr: result.stderr,
-                    }),
-                }],
-                isError: result.code !== 0 || result.timedOut,
-            };
-        } catch (err) {
-            return {
-                content: [{ type: 'text', text: `claude -p failed: ${err instanceof Error ? err.message : String(err)}` }],
-                isError: true,
-            };
-        }
-    },
-);
-
-server.registerTool(
-    'start_claude_session',
-    {
-        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-        description: 'Start an interactive Claude Code terminal session in a PTY. Use read_claude_session and send_claude_input to interact with it. In a folder Claude Code has not been told to trust yet, the session first shows a trust dialog; the returned hint explains how to answer it.',
-        inputSchema: {
-            prompt: z.string().optional().describe('Optional initial prompt to pass to claude.'),
-            cwd: z.string().optional().describe('Working directory for the Claude session. Defaults to this MCP process working directory.'),
-            claude_command: z.string().optional().describe('Claude executable path or command name. Defaults to CLAUDE_CODE_CLI_PATH or claude.'),
-            model: z.string().optional().describe('Optional model override, passed as --model.'),
-            agent: z.string().optional().describe('Optional Claude Code agent override, passed as --agent.'),
-            effort: z.string().optional().describe('Optional effort level (low, medium, high, xhigh, max), passed as --effort.'),
-            permission_mode: permissionModeSchema.optional().describe('Permission mode for the interactive session. Defaults to the user\'s Claude Code settings.'),
-            add_dirs: z.array(z.string()).optional().default([]).describe('Additional directories to grant access with --add-dir.'),
-            allowed_tools: z.array(z.string()).optional().default([]).describe('Tools that can run without prompting, passed as --allowedTools.'),
-            disallowed_tools: z.array(z.string()).optional().default([]).describe('Tool deny rules, passed as --disallowedTools.'),
-            tools: z.string().optional().describe('Restrict built-in tools, passed as --tools.'),
-            mcp_config: z.array(z.string()).optional().default([]).describe('MCP config JSON paths or inline strings, passed as --mcp-config.'),
-            settings: z.string().optional().describe('Settings JSON path or inline string, passed as --settings.'),
-            system_prompt: z.string().optional().describe('Replace the default system prompt.'),
-            append_system_prompt: z.string().optional().describe('Append text to the default system prompt.'),
-            resume: z.string().optional().describe('Session ID of an earlier conversation to resume, passed as --resume.'),
-            continue_conversation: z.boolean().optional().default(false).describe('Continue the most recent conversation in cwd, passed as --continue.'),
-            verbose: z.boolean().optional().default(false).describe('Enable verbose output.'),
-            bare: z.boolean().optional().default(false).describe('Use bare mode.'),
-            safe_mode: z.boolean().optional().default(false).describe('Start with customizations disabled.'),
-            remote_control: z.boolean().optional().default(false).describe('Pass --remote-control to make the interactive session controllable from Claude.ai or the Claude app.'),
-            dangerously_skip_permissions: z.boolean().optional().default(false).describe('Pass --dangerously-skip-permissions. Use only in isolated trusted environments.'),
-            cols: z.number().int().min(40).max(240).optional().default(120).describe('PTY columns.'),
-            rows: z.number().int().min(10).max(80).optional().default(32).describe('PTY rows.'),
-            initial_read_ms: z.number().int().min(0).max(MAX_WAIT_MS).optional().default(3000).describe('Maximum milliseconds to wait before returning initial output.'),
-            until_idle_ms: z.number().int().min(0).max(60_000).optional().default(0).describe(idleDescription),
-            view: outputViewSchema.optional().default('screen').describe(outputViewDescription),
-        },
-    },
-    async ({ prompt, cwd, claude_command, model, agent, effort, permission_mode, add_dirs, allowed_tools, disallowed_tools, tools, mcp_config, settings, system_prompt, append_system_prompt, resume, continue_conversation, verbose, bare, safe_mode, remote_control, dangerously_skip_permissions, cols, rows, initial_read_ms, until_idle_ms, view }) => {
-        try {
-            const resolvedCwd = resolveCwd(cwd);
-            const command = claudeCommand(claude_command);
-            const args: string[] = [];
-            appendCommonClaudeArgs(args, {
-                model,
-                agent,
-                effort,
-                permissionMode: permission_mode,
-                addDirs: add_dirs,
-                allowedTools: allowed_tools,
-                disallowedTools: disallowed_tools,
-                tools,
-                mcpConfig: mcp_config,
-                settings,
-                systemPrompt: system_prompt,
-                appendSystemPrompt: append_system_prompt,
-                resume,
-                continueConversation: continue_conversation,
-                dangerouslySkipPermissions: dangerously_skip_permissions,
-                bare,
-                safeMode: safe_mode,
-                verbose,
-            });
-            if (remote_control) args.push('--remote-control');
-            appendPrompt(args, prompt);
-
-            const term = pty.spawn(command, args, {
-                name: isWindows ? 'xterm' : 'xterm-256color',
-                cols,
-                rows,
-                cwd: resolvedCwd,
-                env: childEnv(),
-            });
-
-            const id = randomUUID();
-            const session: ClaudeSession = {
-                id,
-                command,
-                args,
-                cwd: resolvedCwd,
-                createdAt: new Date().toISOString(),
-                cols,
-                rows,
-                process: term,
-                terminal: new Terminal({ cols, rows, scrollback: SCROLLBACK_LINES, allowProposedApi: true }),
-                output: '',
-                lastOutputAt: Date.now(),
-            };
-            sessions.set(id, session);
-
-            term.onData(data => {
-                session.output += data;
-                session.lastOutputAt = Date.now();
-                session.terminal.write(data);
-                trimSessionBuffer(session);
-            });
-            term.onExit(({ exitCode, signal }) => {
-                session.exitCode = exitCode;
-                session.exitSignal = signal;
-                session.output += `\n[Claude Code session exited: code=${exitCode} signal=${signal}]\n`;
-                session.terminal.write(`\r\n[Claude Code session exited: code=${exitCode} signal=${signal}]\r\n`);
-                trimSessionBuffer(session);
-            });
-
-            await waitForSession(session, initial_read_ms, until_idle_ms);
-
-            return {
-                content: [{
-                    type: 'text',
-                    text: jsonText({
-                        command,
-                        args,
-                        cwd: resolvedCwd,
-                        ...await sessionStatus(session, view),
-                    }),
-                }],
-            };
-        } catch (err) {
-            return {
-                content: [{ type: 'text', text: `Failed to start Claude Code session: ${err instanceof Error ? err.message : String(err)}` }],
-                isError: true,
-            };
-        }
-    },
-);
-
-server.registerTool(
-    'read_claude_session',
-    {
-        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-        description: 'Read output from a running or recently exited interactive Claude Code session, optionally waiting for Claude Code to go idle first.',
-        inputSchema: {
-            session_id: z.string().describe('Session ID returned by start_claude_session.'),
-            max_chars: z.number().int().min(1).max(MAX_BUFFER_CHARS).optional().default(DEFAULT_READ_CHARS).describe('Maximum characters to return from the end of the output.'),
-            view: outputViewSchema.optional().default('screen').describe(outputViewDescription),
-            wait_ms: z.number().int().min(0).max(MAX_WAIT_MS).optional().default(0).describe('Maximum milliseconds to wait before reading.'),
-            until_idle_ms: z.number().int().min(0).max(60_000).optional().default(0).describe(idleDescription),
-            clear: z.boolean().optional().default(false).describe('After reading, drop the raw buffer and the scrollback history above the current screen.'),
-        },
-    },
-    async ({ session_id, max_chars, view, wait_ms, until_idle_ms, clear }) => {
-        const session = sessions.get(session_id);
-        if (!session) {
-            return { content: [{ type: 'text', text: `Unknown Claude Code session: ${session_id}` }], isError: true };
-        }
-        await waitForSession(session, wait_ms, until_idle_ms);
-        const status = await sessionStatus(session, view, max_chars);
-        if (clear) await clearSessionOutput(session);
-        return { content: [{ type: 'text', text: jsonText(status) }] };
-    },
-);
-
-server.registerTool(
-    'send_claude_input',
-    {
-        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-        description: 'Send text and/or a control key to an interactive Claude Code session, then return its output. Text is sent first (followed by Enter when submit is true), then the control key. To wait for Claude Code to finish its turn, set until_idle_ms (for example 3000) together with a generous read_after_ms.',
-        inputSchema: {
-            session_id: z.string().describe('Session ID returned by start_claude_session.'),
-            text: z.string().optional().default('').describe('Text to send to the Claude Code terminal. Multi-line text is sent as a bracketed paste.'),
-            submit: z.boolean().optional().default(true).describe('Press Enter after text, to submit a prompt from the composer. Has no effect when text is empty.'),
-            control: z.enum(['enter', 'escape', 'tab', 'shift-tab', 'backspace', 'ctrl-c', 'ctrl-d', 'ctrl-l', 'up', 'down', 'left', 'right']).optional().describe('Optional control key to send after text.'),
-            read_after_ms: z.number().int().min(0).max(MAX_WAIT_MS).optional().default(1000).describe('Maximum milliseconds to wait before returning output.'),
-            until_idle_ms: z.number().int().min(0).max(60_000).optional().default(0).describe(idleDescription),
-            max_chars: z.number().int().min(1).max(MAX_BUFFER_CHARS).optional().default(DEFAULT_READ_CHARS).describe('Maximum characters of output to return.'),
-            view: outputViewSchema.optional().default('screen').describe(outputViewDescription),
-        },
-    },
-    async ({ session_id, text, submit, control, read_after_ms, until_idle_ms, max_chars, view }) => {
-        const session = sessions.get(session_id);
-        if (!session) {
-            return { content: [{ type: 'text', text: `Unknown Claude Code session: ${session_id}` }], isError: true };
-        }
-        if (session.exitCode !== undefined) {
-            return { content: [{ type: 'text', text: `Claude Code session has exited: ${session_id}` }], isError: true };
-        }
-
-        try {
-            if (text) {
-                session.process.write(/[\r\n]/.test(text) ? `\x1b[200~${text}\x1b[201~` : text);
-                if (submit) {
-                    // Give the composer a moment to take the text in, so Enter is not treated as part of a paste.
-                    await sleep(100);
-                    session.process.write('\r');
-                }
-            }
-            if (control) session.process.write(controlSequence(control));
-            await waitForSession(session, read_after_ms, until_idle_ms);
-            return { content: [{ type: 'text', text: jsonText(await sessionStatus(session, view, max_chars)) }] };
-        } catch (err) {
-            return {
-                content: [{ type: 'text', text: `Failed to send input: ${err instanceof Error ? err.message : String(err)}` }],
-                isError: true,
-            };
-        }
-    },
-);
-
-server.registerTool(
-    'stop_claude_session',
-    {
-        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-        description: 'Stop an interactive Claude Code session.',
-        inputSchema: {
-            session_id: z.string().describe('Session ID returned by start_claude_session.'),
-            force: z.boolean().optional().default(false).describe('Kill the PTY immediately instead of letting Claude Code exit through Ctrl+C first.'),
-        },
-    },
-    async ({ session_id, force }) => {
-        const session = sessions.get(session_id);
-        if (!session) {
-            return { content: [{ type: 'text', text: `Unknown Claude Code session: ${session_id}` }], isError: true };
-        }
-        try {
-            if (session.exitCode === undefined && !force) {
-                // Claude Code exits on a second Ctrl+C; the first one only interrupts or clears input.
-                session.process.write('\x03');
-                await sleep(200);
-                session.process.write('\x03');
-                await waitForSession(session, 3_000);
-            }
-            const exitedCleanly = session.exitCode !== undefined;
-            killSession(session);
-            sessions.delete(session_id);
-            return { content: [{ type: 'text', text: `Stopped Claude Code session ${session_id}${exitedCleanly ? '' : ' (killed)'}.` }] };
-        } catch (err) {
-            return {
-                content: [{ type: 'text', text: `Failed to stop Claude Code session: ${err instanceof Error ? err.message : String(err)}` }],
-                isError: true,
-            };
-        }
-    },
-);
-
-server.registerTool(
-    'list_claude_sessions',
-    {
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        description: 'List interactive Claude Code sessions currently tracked by this MCP process.',
-        inputSchema: {},
-    },
-    async () => ({
-        content: [{
-            type: 'text',
-            text: jsonText([...sessions.values()].map(session => ({
-                sessionId: session.id,
-                command: session.command,
-                args: session.args,
-                cwd: session.cwd,
-                createdAt: session.createdAt,
-                running: session.exitCode === undefined,
-                exitCode: session.exitCode,
-                exitSignal: session.exitSignal,
-                idleMs: Date.now() - session.lastOutputAt,
-                bufferedChars: session.output.length,
-            }))),
-        }],
-    }),
 );
 
 let shuttingDown = false;
 function shutdown(reason: string): void {
     if (shuttingDown) return;
     shuttingDown = true;
-    log(`Shutting down (${reason}); stopping ${sessions.size} session(s)`);
-    for (const session of sessions.values()) killSession(session);
-    sessions.clear();
+    log(`Shutting down (${reason}); closing ${sessions.size} session(s)`);
+    for (const s of [...sessions.values()]) closeSession(s);
     process.exit(0);
 }
 
 async function main(): Promise<void> {
     const transport = new StdioServerTransport();
     await server.connect(transport);
-    // Running PTYs keep the event loop alive, so exit explicitly when the client goes away.
+    // Running Claude processes keep the event loop alive, so exit explicitly when the client goes away.
     process.stdin.on('end', () => shutdown('stdin closed'));
     process.stdin.on('close', () => shutdown('stdin closed'));
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
@@ -712,13 +823,7 @@ async function main(): Promise<void> {
     log('Claude Code Terminal MCP server running on stdio');
 }
 
-process.on('exit', () => {
-    for (const session of sessions.values()) {
-        try { session.process.kill(); } catch { /* best effort */ }
-    }
-});
-
-main().catch((err) => {
+main().catch(err => {
     process.stderr.write(`Fatal error: ${err}\n`);
     process.exit(1);
 });

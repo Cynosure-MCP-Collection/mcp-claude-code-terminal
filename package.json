@@ -2,7 +2,7 @@
     "name": "@cynosure-mcp/claude-code-terminal",
     "mcpName": "io.github.andreasjhagen/claude-code-terminal",
     "version": "1.0.1",
-    "description": "MCP server for starting and controlling Claude Code CLI coding sessions",
+    "description": "MCP server that lets other agents delegate coding tasks to Claude through the Claude Agent SDK",
     "type": "module",
     "main": "dist/index.js",
     "bin": {
@@ -16,10 +16,9 @@
         "version": "node scripts/sync-version.mjs && git add server.json"
     },
     "dependencies": {
+        "@anthropic-ai/claude-agent-sdk": "^0.3.341",
         "@modelcontextprotocol/sdk": "^1.32.1",
-        "@xterm/headless": "^6.0.0",
-        "node-pty": "^1.1.0",
-        "zod": "^3.24.0"
+        "zod": "^4.6.7"
     },
     "devDependencies": {
         "@types/node": "^22.0.0",
@@ -40,7 +39,8 @@
         "claude",
         "claude-code",
         "anthropic",
-        "terminal",
+        "claude-agent-sdk",
+        "agent-delegation",
         "coding-agent"
     ],
     "repository": {
